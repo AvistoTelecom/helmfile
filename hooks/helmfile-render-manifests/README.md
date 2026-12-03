@@ -37,6 +37,7 @@ caches it under `$PREK_HOME` / `$PRE_COMMIT_HOME` (kept by the CI pre-commit com
 | `HELMFILE_RENDER_MANIFESTS_BASE_URL` | `https://github.com/AvistoTelecom/helmfile/releases/download` | mirror of the releases |
 | `HELMFILE_RENDER_MANIFESTS_CACHE` | `$PREK_HOME` or `$PRE_COMMIT_HOME` + `/helmfile-render-manifests` | download cache |
 
-To release: bump `VERSION` in `run.sh`, merge, then push the same tag (`render-manifests-vX.Y.Z`).
-The `render-manifests release` workflow builds the binaries and publishes the GitHub release; it
-fails if the tag and `VERSION` differ.
+To release: set `VERSION` in `run.sh` to `render-manifests-<helmfile version>` (the latest `v*`
+upstream tag merged in this fork, `git describe --tags --abbrev=0 --match 'v[0-9]*'`), merge,
+then push the same tag. The `render-manifests release` workflow builds the binaries and publishes
+the GitHub release; it fails if the tag, `VERSION` and the helmfile version differ.
