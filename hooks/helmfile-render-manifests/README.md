@@ -23,3 +23,20 @@ Hook flags, then `--`, then any normal helmfile arguments (nothing is re-impleme
 
 One hook entry per output file (e.g. per environment). Rendering ignores any kube context
 (`KUBECONFIG=/dev/null`) so the output matches a CI render.
+
+## Released binary
+
+The hook does not build helmfile (a cold `go install` takes ~8Gi of disk and minutes): `run.sh`
+downloads the `helmfile-render-manifests_<os>_<arch>` binary of the release pinned in its
+`VERSION` (linux/darwin, amd64/arm64, ~180MB), checks it against the release `checksums.txt`, and
+caches it under `$PREK_HOME` / `$PRE_COMMIT_HOME` (kept by the CI pre-commit components). Needs
+`curl` or `wget`, and `sha256sum` or `shasum`.
+
+| Variable | Default | |
+|---|---|---|
+| `HELMFILE_RENDER_MANIFESTS_BASE_URL` | `https://github.com/AvistoTelecom/helmfile/releases/download` | mirror of the releases |
+| `HELMFILE_RENDER_MANIFESTS_CACHE` | `$PREK_HOME` or `$PRE_COMMIT_HOME` + `/helmfile-render-manifests` | download cache |
+
+To release: bump `VERSION` in `run.sh`, merge, then push the same tag (`render-manifests-vX.Y.Z`).
+The `render-manifests release` workflow builds the binaries and publishes the GitHub release; it
+fails if the tag and `VERSION` differ.
