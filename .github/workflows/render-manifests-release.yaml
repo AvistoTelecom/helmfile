@@ -1,12 +1,20 @@
 name: render-manifests release
 
-# Builds the render-manifests pre-commit hook binary (hooks/helmfile-render-manifests) and, on a
-# render-manifests-v* tag, publishes it as a release that hooks/helmfile-render-manifests/run.sh
-# downloads. Kept apart from the upstream helmfile release (tags v0*/v1*).
+# Builds the render-manifests pre-commit hook binary (hooks/helmfile-render-manifests) on pull
+# requests and pushes to main (kept as a workflow artifact), and on a render-manifests-v* tag
+# publishes it as the release that hooks/helmfile-render-manifests/run.sh downloads. Kept apart
+# from the upstream helmfile release (tags v0*/v1*).
 on:
   push:
+    branches: [main]
     tags:
       - "render-manifests-v*"
+    paths: # not evaluated for tag pushes
+      - "hooks/helmfile-render-manifests/**"
+      - ".pre-commit-hooks.yaml"
+      - ".github/workflows/render-manifests-release.yaml"
+      - "go.mod"
+      - "go.sum"
   pull_request:
     branches: [main]
     paths:
@@ -41,6 +49,13 @@ jobs:
           cd dist && sha256sum helmfile-render-manifests_* > checksums.txt && cat checksums.txt && ls -lh
       - name: Smoke test
         run: dist/helmfile-render-manifests_linux_amd64 2>&1 | grep -q usage
+      - name: Upload build
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: helmfile-render-manifests
+          path: dist/
+          retention-days: 14
       - name: Publish
         if: startsWith(github.ref, 'refs/tags/')
         env:
