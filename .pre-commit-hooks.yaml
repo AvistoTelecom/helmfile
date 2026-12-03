@@ -2,8 +2,8 @@
 # Hook flags: --output (required), --check, --fail-on-secret=true
 - id: render-manifests
   name: render helmfile manifests (keep rendered output in sync, no Secret)
-  description: Renders helmfile environments with an embedded helm (nothing to install) and fails when the committed output is stale or contains a Secret.
-  entry: helmfile-render-manifests
-  language: golang
+  description: Renders helmfile environments with an embedded helm (nothing to install) and fails when the committed output is stale or contains a Secret. Runs the released binary (linux/darwin, amd64/arm64), downloaded once and cached.
+  entry: hooks/helmfile-render-manifests/run.sh
+  language: script
   files: \.(ya?ml|gotmpl|tpl)$
   pass_filenames: false

@@ -1,0 +1,58 @@
+name: render-manifests release
+
+# Builds the render-manifests pre-commit hook binary (hooks/helmfile-render-manifests) and, on a
+# render-manifests-v<helmfile version>-<n> tag, publishes it as the release that
+# hooks/helmfile-render-manifests/run.sh downloads. Kept apart from the upstream helmfile release
+# (tags v0*/v1*).
+on:
+  push:
+    tags:
+      - "render-manifests-v*"
+  pull_request:
+    branches: [main]
+    paths:
+      - "hooks/helmfile-render-manifests/**"
+      - ".pre-commit-hooks.yaml"
+      - ".github/workflows/render-manifests-release.yaml"
+      - "go.mod"
+      - "go.sum"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # tags, for the helmfile version
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Tag matches run.sh VERSION and the fork's helmfile version
+        run: |
+          # render-manifests-<helmfile version>[-<n>]: the -<n> suffix numbers hook releases on one helmfile version
+          helmfile_version=$(git describe --tags --abbrev=0 --match 'v[0-9]*')
+          version=$(sed -n 's/^VERSION="\(.*\)"$/\1/p' hooks/helmfile-render-manifests/run.sh)
+          echo "${version}" | grep -Eqx "render-manifests-$(echo "${helmfile_version}" | sed 's/\./\\./g')(-[0-9]+)?" \
+            || { echo "run.sh VERSION ${version} must be render-manifests-${helmfile_version}-<n>" >&2; exit 1; }
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "${version}" ]; then
+            echo "tag ${GITHUB_REF_NAME} must be ${version} (run.sh VERSION)" >&2; exit 1
+          fi
+      - name: Build
+        run: |
+          mkdir dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 \
+              go build -trimpath -ldflags "-s -w" \
+              -o "dist/helmfile-render-manifests_${target%/*}_${target#*/}" ./hooks/helmfile-render-manifests
+          done
+          cd dist && sha256sum helmfile-render-manifests_* > checksums.txt && cat checksums.txt && ls -lh
+      - name: Smoke test
+        run: dist/helmfile-render-manifests_linux_amd64 2>&1 | grep -q usage
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes "render-manifests pre-commit hook binaries" --latest=false
