@@ -1,7 +1,7 @@
 name: render-manifests release
 
 # Builds the render-manifests pre-commit hook binary (hooks/helmfile-render-manifests) and, on a
-# render-manifests-v<helmfile version> tag, publishes it as the release that
+# render-manifests-v<helmfile version>-<n> tag, publishes it as the release that
 # hooks/helmfile-render-manifests/run.sh downloads. Kept apart from the upstream helmfile release
 # (tags v0*/v1*).
 on:
@@ -32,11 +32,13 @@ jobs:
           go-version-file: go.mod
       - name: Tag matches run.sh VERSION and the fork's helmfile version
         run: |
-          expected="render-manifests-$(git describe --tags --abbrev=0 --match 'v[0-9]*')"
-          grep -qx "VERSION=\"${expected}\"" hooks/helmfile-render-manifests/run.sh \
-            || { echo "run.sh VERSION must be ${expected}" >&2; exit 1; }
-          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "${expected}" ]; then
-            echo "tag ${GITHUB_REF_NAME} must be ${expected}" >&2; exit 1
+          # render-manifests-<helmfile version>[-<n>]: the -<n> suffix numbers hook releases on one helmfile version
+          helmfile_version=$(git describe --tags --abbrev=0 --match 'v[0-9]*')
+          version=$(sed -n 's/^VERSION="\(.*\)"$/\1/p' hooks/helmfile-render-manifests/run.sh)
+          echo "${version}" | grep -Eqx "render-manifests-$(echo "${helmfile_version}" | sed 's/\./\\./g')(-[0-9]+)?" \
+            || { echo "run.sh VERSION ${version} must be render-manifests-${helmfile_version}-<n>" >&2; exit 1; }
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "${version}" ]; then
+            echo "tag ${GITHUB_REF_NAME} must be ${version} (run.sh VERSION)" >&2; exit 1
           fi
       - name: Build
         run: |

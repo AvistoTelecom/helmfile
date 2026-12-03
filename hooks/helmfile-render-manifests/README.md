@@ -37,7 +37,11 @@ caches it under `$PREK_HOME` / `$PRE_COMMIT_HOME` (kept by the CI pre-commit com
 | `HELMFILE_RENDER_MANIFESTS_BASE_URL` | `https://github.com/AvistoTelecom/helmfile/releases/download` | mirror of the releases |
 | `HELMFILE_RENDER_MANIFESTS_CACHE` | `$PREK_HOME` or `$PRE_COMMIT_HOME` + `/helmfile-render-manifests` | download cache |
 
-To release: set `VERSION` in `run.sh` to `render-manifests-<helmfile version>` (the latest `v*`
-upstream tag merged in this fork, `git describe --tags --abbrev=0 --match 'v[0-9]*'`), merge,
-then push the same tag. The `render-manifests release` workflow builds the binaries and publishes
-the GitHub release; it fails if the tag, `VERSION` and the helmfile version differ.
+To release: set `VERSION` in `run.sh` to `render-manifests-<helmfile version>-<n>`, merge, then push
+the same tag. `<helmfile version>` is the latest upstream `v*` tag merged in this fork
+(`git describe --tags --abbrev=0 --match 'v[0-9]*'`) and `<n>` numbers the hook releases built on
+it: start at `-1`, bump it for a hook change on the same helmfile version, restart at `-1` after
+syncing a newer helmfile (e.g. `render-manifests-v1.8.2-1`, `render-manifests-v1.8.2-2`,
+`render-manifests-v1.9.0-1`). The `render-manifests release` workflow builds the binaries and
+publishes the GitHub release; it fails if the tag and `VERSION` differ, or if `VERSION` does not
+match the helmfile version.
