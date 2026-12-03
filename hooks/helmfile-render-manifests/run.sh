@@ -6,7 +6,7 @@ set -eu
 
 # render-manifests-<helmfile version of this fork>-<n>, same as the release tag (the release
 # workflow refuses a mismatch).
-VERSION="render-manifests-v1.8.2-1"
+VERSION="render-manifests-v1.8.6-1"
 BASE_URL="${HELMFILE_RENDER_MANIFESTS_BASE_URL:-https://github.com/AvistoTelecom/helmfile/releases/download}"
 
 os=$(uname -s | tr '[:upper:]' '[:lower:]')
