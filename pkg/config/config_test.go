@@ -52,6 +52,22 @@ func TestNewCLIConfigImplStateValuesSet(t *testing.T) {
 			set:  []string{"message=,count=2"},
 			want: map[string]any{"message": "", "count": int64(2)},
 		},
+		// Follow-up to #2855: empty flags are no-ops and space-led keys are errors.
+		{
+			name: "empty flag value is ignored",
+			set:  []string{""},
+			want: map[string]any{},
+		},
+		{
+			name: "empty flag does not discard other flags",
+			set:  []string{"count=1", "", "count=2"},
+			want: map[string]any{"count": int64(2)},
+		},
+		{
+			name: "spaces within values are preserved",
+			set:  []string{"message= hello world ,count=2"},
+			want: map[string]any{"message": " hello world ", "count": int64(2)},
+		},
 		{
 			name: "backslashes before other characters are preserved",
 			set:  []string{`path=C:\tmp\config`},
@@ -78,6 +94,11 @@ func TestNewCLIConfigImplStateValuesSet(t *testing.T) {
 			},
 		},
 		{
+			name: "nested list indexes",
+			set:  []string{`matrix[0][1]=x`},
+			want: map[string]any{"matrix": []any{[]any{nil, "x"}}},
+		},
+		{
 			name: "even backslashes leave comma as an assignment separator",
 			set:  []string{`path=C:\\,count=2`},
 			want: map[string]any{"path": `C:\\`, "count": int64(2)},
@@ -102,6 +123,36 @@ func TestNewCLIConfigImplStateValuesSet(t *testing.T) {
 			set:     []string{"=hello"},
 			wantErr: `invalid assignment "=hello": expected <key>=<value>`,
 		},
+		{
+			name:    "leading space in first key is rejected",
+			set:     []string{" count=2"},
+			wantErr: `--state-values-set: invalid assignment " count=2": expected <key>=<value>`,
+		},
+		{
+			name:    "leading space after comma is rejected",
+			set:     []string{"a=1, b=2"},
+			wantErr: `--state-values-set: invalid assignment " b=2": expected <key>=<value>`,
+		},
+		{
+			name:    "leading tab after comma is rejected",
+			set:     []string{"a=1,\tb=2"},
+			wantErr: `--state-values-set: invalid assignment "\tb=2": expected <key>=<value>`,
+		},
+		{
+			name:    "negative list index is rejected",
+			set:     []string{"servers[-1].host=a"},
+			wantErr: `--state-values-set: invalid assignment "servers[-1].host=a": negative index -1 not allowed in "servers[-1]"`,
+		},
+		{
+			name:    "list index above the maximum is rejected",
+			set:     []string{"servers[65537]=a"},
+			wantErr: `--state-values-set: invalid assignment "servers[65537]=a": index 65537 in "servers[65537]" is greater than the maximum supported index of 65536`,
+		},
+		{
+			name:    "malformed list index is rejected",
+			set:     []string{"servers[a].host=b"},
+			wantErr: `--state-values-set: invalid assignment "servers[a].host=b": invalid list index in "servers[a]": expected <key>[<index>]`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -110,6 +161,7 @@ func TestNewCLIConfigImplStateValuesSet(t *testing.T) {
 			err := NewCLIConfigImpl(g)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
+				assert.Empty(t, g.StateValuesSet())
 				return
 			}
 			require.NoError(t, err)
@@ -167,6 +219,66 @@ func TestNewCLIConfigImplStateValuesSetString(t *testing.T) {
 				"annotations": map[string]any{"example.com/key": "first,second"},
 			},
 		},
+		{
+			name: "escaped commas in keys",
+			set:  []string{`a\,b=1,c=2`},
+			want: map[string]any{"a,b": "1", "c": "2"},
+		},
+		{
+			name:    "even backslashes before comma expose malformed assignment",
+			set:     []string{`a\\,b=1`},
+			wantErr: `--state-values-set-string: invalid assignment "a\\\\": expected <key>=<value>`,
+		},
+		{
+			name: "odd backslashes escape comma in key",
+			set:  []string{`a\\\,b=1,c=2`},
+			want: map[string]any{`a\,b`: "1", "c": "2"},
+		},
+		{
+			name:    "assignment without equals sign is rejected",
+			set:     []string{"count=2,message"},
+			wantErr: `--state-values-set-string: invalid assignment "message": expected <key>=<value>`,
+		},
+		{
+			name:    "assignment without equals sign before another assignment is rejected",
+			set:     []string{"count=2,message,zone=a"},
+			wantErr: `--state-values-set-string: invalid assignment "message": expected <key>=<value>`,
+		},
+		{
+			name:    "empty key is rejected",
+			set:     []string{"=hello"},
+			wantErr: `--state-values-set-string: invalid assignment "=hello": expected <key>=<value>`,
+		},
+		{
+			name:    "leading comma is rejected",
+			set:     []string{",count=2"},
+			wantErr: `--state-values-set-string: invalid assignment "": expected <key>=<value>`,
+		},
+		{
+			name: "empty flag value is ignored",
+			set:  []string{""},
+			want: map[string]any{},
+		},
+		{
+			name:    "trailing comma is rejected",
+			set:     []string{"message=hello,"},
+			wantErr: `--state-values-set-string: invalid assignment "": expected <key>=<value>`,
+		},
+		{
+			name:    "negative list index is rejected",
+			set:     []string{"servers[-1]=a"},
+			wantErr: `--state-values-set-string: invalid assignment "servers[-1]=a": negative index -1 not allowed in "servers[-1]"`,
+		},
+		{
+			name: "nested list indexes",
+			set:  []string{"matrix[0][1]=x"},
+			want: map[string]any{"matrix": []any{[]any{nil, "x"}}},
+		},
+		{
+			name:    "malformed list index is rejected",
+			set:     []string{"servers[0]host=a"},
+			wantErr: `--state-values-set-string: invalid assignment "servers[0]host=a": invalid list index in "servers[0]host": expected <key>[<index>]`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -175,6 +287,7 @@ func TestNewCLIConfigImplStateValuesSetString(t *testing.T) {
 			err := NewCLIConfigImpl(g)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
+				assert.Empty(t, g.StateValuesSet())
 				return
 			}
 			require.NoError(t, err)

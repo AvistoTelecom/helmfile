@@ -15,9 +15,7 @@ Available Commands:
   build        Build all resources from state file
   create       Create a helmfile deployment project scaffold
   cache        Cache management
-  charts       DEPRECATED: sync releases from state file (helm upgrade --install)
   completion   Generate the autocompletion script for the specified shell
-  delete       DEPRECATED: delete releases from state file (helm delete)
   deps         Update charts based on their requirements
   destroy      Destroys and then purges releases
   diff         Diff releases defined in state file
@@ -100,6 +98,18 @@ helmfile --state-values-set-string 'zone="zone1,zone2",imageTag=1.23.3' build
 
 Malformed assignments (missing `=`, empty key, or a trailing comma) are reported
 as errors instead of being partially applied.
+List indexes follow Helm's `--set` syntax: `servers[0].host=a` sets a field of
+the first list element, and `matrix[0][1]=x` sets an element of a nested list.
+A malformed index such as `servers[a]` or `servers[0]host` is reported as an error.
+An empty flag value is ignored. Do not put spaces before a key; spaces inside
+values are preserved.
+
+### build
+
+`helmfile build` prints the rendered Helmfile state. Release options such as
+`dependencies`, `forceNamespace`, `jsonPatches`, `strategicMergePatches`, and
+`transformers` remain in that output without triggering chart rendering during
+the build. Use `helmfile template` to render the resulting Kubernetes manifests.
 
 ### init
 
@@ -404,16 +414,7 @@ The `helmfile destroy` sub-command uninstalls and purges all the releases define
 
 `helmfile --interactive destroy` instructs Helmfile to request your confirmation before actually deleting releases.
 
-`destroy` basically runs `helm uninstall --purge` on all the targeted releases. If you don't want purging, use `helmfile delete` instead.
-If `--skip-charts` flag is not set, destroy would prepare all releases, by fetching charts and templating them.
-
-### delete (DEPRECATED)
-
-The `helmfile delete` sub-command deletes all the releases defined in the manifests.
-
-`helmfile --interactive delete` instructs Helmfile to request your confirmation before actually deleting releases.
-
-Note that `delete` doesn't purge releases. So `helmfile delete && helmfile sync` results in sync failed due to that releases names are not deleted but preserved for future references. If you really want to remove releases for reuse, add `--purge` flag to run it like `helmfile delete --purge`.
+`destroy` basically runs `helm uninstall` on all the targeted releases.
 If `--skip-charts` flag is not set, destroy would prepare all releases, by fetching charts and templating them.
 
 ### secrets
@@ -566,6 +567,11 @@ helmfile print-env --output json
 # Print a specific environment
 helmfile print-env -e production
 ```
+
+### write-values
+
+Use `helmfile write-values --set replicas=2` to override values in the generated YAML.
+The command applies `--set` overrides after merging the release values and any files passed with `--values`.
 
 ### status
 

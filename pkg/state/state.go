@@ -33,6 +33,7 @@ import (
 	"go.uber.org/zap"
 	helmchart "helm.sh/helm/v3/pkg/chart"
 	cliv3 "helm.sh/helm/v3/pkg/cli"
+	"helm.sh/helm/v3/pkg/strvals"
 	cliv4 "helm.sh/helm/v4/pkg/cli"
 
 	"github.com/helmfile/helmfile/pkg/agent/llm"
@@ -782,7 +783,7 @@ func (st *HelmState) reformat(spec *ReleaseSpec) []string {
 		// This is intentionally `kubecontext != "" || ns != ""`, but "ns != ""
 		// To avoid conflating kubecontext=,namespace=foo,name=bar and kubecontext=foo,namespace=,name=bar
 		// as they are both `foo/bar`, we explicitly differentiate each with `foo//bar` and `foo/bar`.
-		// Note that `foo//bar` is not always a equivalent to `foo/default/bar` as the default namespace is depedent on
+		// Note that `foo//bar` is not always a equivalent to `foo/default/bar` as the default namespace is dependent on
 		// the user's kubeconfig.
 		if kubecontext != "" || ns != "" {
 			componentsAfterOverride = append(componentsAfterOverride, ns)
@@ -1025,7 +1026,14 @@ func (st *HelmState) prepareSyncReleases(helm helmexec.Interface, additionalValu
 	return res, errs
 }
 
-func (st *HelmState) isReleaseInstalled(context helmexec.HelmContext, helm helmexec.Interface, release ReleaseSpec) (bool, error) {
+// isReleaseInstalled reports whether the release exists in the cluster, and
+// whether it is in the "deployed" state. apply uses the second value to force
+// an upgrade for releases that exist but never reached "deployed" (e.g.
+// failed or pending), so that an unchanged helm-diff does not silently skip
+// them. The `helm status` existence-check path cannot distinguish states, so
+// it conservatively reports deployed=true to preserve its historical
+// skip-on-no-change behavior.
+func (st *HelmState) isReleaseInstalled(context helmexec.HelmContext, helm helmexec.Interface, release ReleaseSpec) (bool, bool, error) {
 	if os.Getenv(envvar.UseHelmStatusToCheckReleaseExistence) != "" {
 		st.logger.Debugf("Checking release existence using `helm status` for release %s", release.Name)
 
@@ -1035,16 +1043,19 @@ func (st *HelmState) isReleaseInstalled(context helmexec.HelmContext, helm helme
 		}
 		err := helm.ReleaseStatus(context, release.Name, flags...)
 		if err != nil && strings.Contains(err.Error(), "Error: release: not found") {
-			return false, nil
+			return false, false, nil
 		}
-		return true, err
+		return true, true, err
 	}
 
 	out, err := st.listReleases(context, helm, &release)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	return out != "", nil
+	if out.Status == "" {
+		return false, false, nil
+	}
+	return true, out.Status == "deployed", nil
 }
 
 func (st *HelmState) DetectReleasesToBeDeletedForSync(helm helmexec.Interface, releases []ReleaseSpec) ([]ReleaseSpec, error) {
@@ -1053,7 +1064,7 @@ func (st *HelmState) DetectReleasesToBeDeletedForSync(helm helmexec.Interface, r
 		release := releases[i]
 
 		if !release.Desired() {
-			installed, err := st.isReleaseInstalled(st.createHelmContext(&release, 0), helm, release)
+			installed, _, err := st.isReleaseInstalled(st.createHelmContext(&release, 0), helm, release)
 			if err != nil {
 				return nil, err
 			}
@@ -1072,7 +1083,7 @@ func (st *HelmState) DetectReleasesToBeDeleted(helm helmexec.Interface, releases
 	for i := range releases {
 		release := releases[i]
 
-		installed, err := st.isReleaseInstalled(st.createHelmContext(&release, 0), helm, release)
+		installed, _, err := st.isReleaseInstalled(st.createHelmContext(&release, 0), helm, release)
 		if err != nil {
 			return nil, err
 		} else if installed {
@@ -1141,7 +1152,7 @@ func ReleaseToID(r *ReleaseSpec) string {
 			// Before https://github.com/roboll/helmfile/pull/1823 they were both `foo/bar` which turned out to break `needs` in many ways.
 			//
 			// We now explicitly differentiate each with `foo//bar` and `foo/bar`.
-			// Note that `foo//bar` is not always a equivalent to `foo/default/bar` as the default namespace is depedent on
+			// Note that `foo//bar` is not always a equivalent to `foo/default/bar` as the default namespace is dependent on
 			// the user's kubeconfig.
 			// That's why we use `foo//bar` even if it looked unintuitive.
 			id += "/"
@@ -1322,27 +1333,7 @@ func (st *HelmState) SyncReleases(affectedReleases *AffectedReleases, helm helme
 				if _, err := st.triggerPresyncEvent(release, "sync", relCtx); err != nil {
 					relErr = newReleaseFailedError(release, err)
 				} else if !release.Desired() {
-					installed, err := st.isReleaseInstalled(context, helm, *release)
-					if err != nil {
-						relErr = newReleaseFailedError(release, err)
-					} else if installed {
-						var args []string
-						deletionFlags := st.appendConnectionFlags(args, release)
-						m.Lock()
-						if _, err := st.triggerReleaseEvent("preuninstall", nil, release, "sync", context.Ctx); err != nil {
-							affectedReleases.DeleteFailed = append(affectedReleases.DeleteFailed, release)
-							relErr = newReleaseFailedError(release, err)
-						} else if err := helm.DeleteRelease(context, release.Name, deletionFlags...); err != nil {
-							affectedReleases.DeleteFailed = append(affectedReleases.DeleteFailed, release)
-							relErr = newReleaseFailedError(release, err)
-						} else if _, err := st.triggerReleaseEvent("postuninstall", nil, release, "sync", context.Ctx); err != nil {
-							affectedReleases.DeleteFailed = append(affectedReleases.DeleteFailed, release)
-							relErr = newReleaseFailedError(release, err)
-						} else {
-							affectedReleases.Deleted = append(affectedReleases.Deleted, release)
-						}
-						m.Unlock()
-					}
+					relErr = st.syncUninstallRelease(affectedReleases, helm, context, release, m)
 				} else if release.UpdateStrategy == UpdateStrategyReinstallIfForbidden {
 					relErr = st.performSyncOrReinstallOfRelease(affectedReleases, helm, context, release, chart, m, flags...)
 					if relErr == nil {
@@ -1457,6 +1448,32 @@ func (st *HelmState) SyncReleases(affectedReleases *AffectedReleases, helm helme
 	return nil
 }
 
+func (st *HelmState) syncUninstallRelease(affectedReleases *AffectedReleases, helm helmexec.Interface, context helmexec.HelmContext, release *ReleaseSpec, m *sync.Mutex) *ReleaseError {
+	var relErr *ReleaseError
+	installed, _, err := st.isReleaseInstalled(context, helm, *release)
+	if err != nil {
+		relErr = newReleaseFailedError(release, err)
+	} else if installed {
+		var args []string
+		deletionFlags := st.appendConnectionFlags(args, release)
+		m.Lock()
+		if _, err := st.triggerReleaseEvent("preuninstall", nil, release, "sync", context.Ctx); err != nil {
+			affectedReleases.DeleteFailed = append(affectedReleases.DeleteFailed, release)
+			relErr = newReleaseFailedError(release, err)
+		} else if err := helm.DeleteRelease(context, release.Name, deletionFlags...); err != nil {
+			affectedReleases.DeleteFailed = append(affectedReleases.DeleteFailed, release)
+			relErr = newReleaseFailedError(release, err)
+		} else if _, err := st.triggerReleaseEvent("postuninstall", nil, release, "sync", context.Ctx); err != nil {
+			affectedReleases.DeleteFailed = append(affectedReleases.DeleteFailed, release)
+			relErr = newReleaseFailedError(release, err)
+		} else {
+			affectedReleases.Deleted = append(affectedReleases.Deleted, release)
+		}
+		m.Unlock()
+	}
+	return relErr
+}
+
 func (st *HelmState) performSyncOrReinstallOfRelease(affectedReleases *AffectedReleases, helm helmexec.Interface, context helmexec.HelmContext, release *ReleaseSpec, chart string, m *sync.Mutex, flags ...string) *ReleaseError {
 	if err := st.withChartOperationLock(release, chart, func() error {
 		return helm.SyncRelease(context, release.Name, chart, release.Namespace, flags...)
@@ -1485,7 +1502,7 @@ func (st *HelmState) performSyncOrReinstallOfRelease(affectedReleases *AffectedR
 	}
 
 	st.logger.Infof("Failed to sync due to forbidden updates, attempting to reinstall %q allowed by update strategy", release.Name)
-	installed, err := st.isReleaseInstalled(context, helm, *release)
+	installed, _, err := st.isReleaseInstalled(context, helm, *release)
 	if err != nil {
 		return newReleaseFailedError(release, err)
 	}
@@ -1532,23 +1549,45 @@ func (st *HelmState) performSyncOrReinstallOfRelease(affectedReleases *AffectedR
 	return nil
 }
 
-func (st *HelmState) listReleases(context helmexec.HelmContext, helm helmexec.Interface, release *ReleaseSpec) (string, error) {
+func (st *HelmState) listReleases(context helmexec.HelmContext, helm helmexec.Interface, release *ReleaseSpec) (helmexec.HelmReleaseOutput, error) {
 	flags := st.kubeConnectionFlags(release)
 	if release.Namespace != "" {
 		flags = append(flags, "--namespace", release.Namespace)
 	}
 	flags = append(flags, "--uninstalling")
 	flags = append(flags, "--deployed", "--failed", "--pending")
-	return helm.List(context, "^"+release.Name+"$", flags...)
+	flags = append(flags, "-o", "yaml")
+	// helm treats --filter as a regexp; quote the name so that release names
+	// containing regex metacharacters (e.g. ".") match exactly.
+	filter := "^" + regexp.QuoteMeta(release.Name) + "$"
+	return helm.List(context, filter, flags...)
+}
+
+// latestReleaseRevision returns the latest revision of the release. It prefers
+// `helm history <name> --max 1`, which only reads the records of this release,
+// over `helm list --filter`, which makes helm fetch and decode every release
+// record in the namespace. With many releases in a namespace and a concurrent
+// sync, running one such list per release puts a large, avoidable load on the
+// API server. Falls back to listReleases when the helm implementation does not
+// implement helmexec.ReleaseHistoryReader.
+func (st *HelmState) latestReleaseRevision(context helmexec.HelmContext, helm helmexec.Interface, release *ReleaseSpec) (helmexec.HelmReleaseOutput, error) {
+	reader, ok := helm.(helmexec.ReleaseHistoryReader)
+	if !ok {
+		return st.listReleases(context, helm, release)
+	}
+	flags := st.kubeConnectionFlags(release)
+	if release.Namespace != "" {
+		flags = append(flags, "--namespace", release.Namespace)
+	}
+	return reader.LatestRevision(context, release.Name, flags...)
 }
 
 func (st *HelmState) getDeployedVersion(context helmexec.HelmContext, helm helmexec.Interface, release *ReleaseSpec) (string, error) {
 	//retrieve the version
-	if out, err := st.listReleases(context, helm, release); err == nil {
+	if out, err := st.latestReleaseRevision(context, helm, release); err == nil {
 		chartName := filepath.Base(release.Chart)
-		//the regexp without escapes : .*\s.*\s.*\s.*\schartName-(.*?)\s
-		pat := regexp.MustCompile(".*\\s.*\\s.*\\s.*\\s" + chartName + "-(.*?)\\s")
-		versions := pat.FindStringSubmatch(out)
+		pat := regexp.MustCompile(regexp.QuoteMeta(chartName) + "-(.*)")
+		versions := pat.FindStringSubmatch(out.Chart)
 		if len(versions) > 0 {
 			return versions[1], nil
 		} else {
@@ -1578,7 +1617,8 @@ func releasesNeedCharts(releases []ReleaseSpec) []ReleaseSpec {
 func filterReleasesForBuild(releases []ReleaseSpec) []ReleaseSpec {
 	var filteredReleases []ReleaseSpec
 	for _, r := range releases {
-		if len(r.JSONPatches) == 0 && len(r.StrategicMergePatches) == 0 && len(r.Transformers) == 0 {
+		if len(r.Dependencies) == 0 && r.ForceNamespace == "" &&
+			len(r.JSONPatches) == 0 && len(r.StrategicMergePatches) == 0 && len(r.Transformers) == 0 {
 			filteredReleases = append(filteredReleases, r)
 		}
 	}
@@ -1692,8 +1732,8 @@ func (st *HelmState) getNamedRWMutex(name string) *sync.RWMutex {
 // remote chart, concurrent `helm upgrade`/`helm diff` calls race on helm's
 // internal cache file rename, causing "Access is denied" errors on Windows.
 //
-// For local or pre-fetched charts (release.ChartPath is set), no lock is
-// acquired because the chart is already available locally and helm won't
+// For local charts or pre-fetched charts (release.ChartPath is set), no lock
+// is acquired because the chart is already available locally and helm won't
 // download it.
 //
 // Trade-off: the lock wraps the entire helm operation (download + template +
@@ -1704,7 +1744,7 @@ func (st *HelmState) getNamedRWMutex(name string) *sync.RWMutex {
 // lock is acquired, so a release waiting on the lock may have its kubedog
 // watcher active before helm begins.
 func (st *HelmState) withChartOperationLock(release *ReleaseSpec, chart string, fn func() error) error {
-	if release.ChartPath != "" {
+	if release.ChartPath != "" || isLocalChart(chart) {
 		return fn()
 	}
 	mu := st.getNamedRWMutex("helm-op:" + chart + ":" + release.Version)
@@ -1869,23 +1909,7 @@ func (st *HelmState) rewriteChartDependencies(chartPath string) (string, func(),
 				req = append(req, dep)
 			}
 
-			// Mirror the rewritten file:// repository URLs onto matching lock entries.
-			// Without this, `helm dependency build` would resolve the lock's relative
-			// file:// paths against the (moved) chart directory and fail with
-			// "directory ... not found". Versions in the lock are left untouched.
-			// Match on Name + Alias to handle charts with duplicate dependency names
-			// distinguished by alias.
-			for _, ld := range lock.Dependencies {
-				if !strings.HasPrefix(ld.Repository, "file://") {
-					continue
-				}
-				for _, rd := range req {
-					if rd.Name == ld.Name && rd.Alias == ld.Alias && strings.HasPrefix(rd.Repository, "file://") {
-						ld.Repository = rd.Repository
-						break
-					}
-				}
-			}
+			rewriteLockedDependencyRepositories(lock.Dependencies, req)
 
 			// Normalize lock.Dependencies ImportValues to avoid json.Marshal failures
 			// when go-yaml v2 decodes nested maps as map[interface{}]interface{}.
@@ -1927,6 +1951,25 @@ func (st *HelmState) rewriteChartDependencies(chartPath string) (string, func(),
 	}
 
 	return tempDir, cleanup, nil
+}
+
+// rewriteLockedDependencyRepositories mirrors rewritten file:// repository URLs
+// onto matching lock entries. Without this, helm dependency build would resolve
+// relative paths against the moved chart directory and fail. Versions in the lock
+// are left untouched. Match on Name + Alias to distinguish dependencies with the
+// same name.
+func rewriteLockedDependencyRepositories(locked, requested []*helmchart.Dependency) {
+	for _, ld := range locked {
+		if !strings.HasPrefix(ld.Repository, "file://") {
+			continue
+		}
+		for _, rd := range requested {
+			if rd.Name == ld.Name && rd.Alias == ld.Alias && strings.HasPrefix(rd.Repository, "file://") {
+				ld.Repository = rd.Repository
+				break
+			}
+		}
+	}
 }
 
 // Otherwise, if a chart is not a helm chart, it will call "chartify" to turn it into a chart.
@@ -2761,6 +2804,16 @@ func (st *HelmState) WriteReleasesValues(helm helmexec.Interface, additionalValu
 			}
 		}
 
+		if len(opts.Set) > 0 {
+			// Normalize nested YAML maps to the string keys Helm's parser expects.
+			merged = maputil.DeepCopyMap(merged)
+			for _, value := range opts.Set {
+				if err := strvals.ParseInto(value, merged); err != nil {
+					return []error{fmt.Errorf("applying --set for release %s: %w", release.Name, err)}
+				}
+			}
+		}
+
 		var buf bytes.Buffer
 
 		encoder := yaml.NewEncoder(&buf)
@@ -3023,6 +3076,10 @@ type diffPrepareResult struct {
 	files                   []string
 	upgradeDueToSkippedDiff bool
 	suppressDiff            bool
+	// deployed reports whether the release exists in the "deployed" state.
+	// It is only populated when the caller acts on the diff result
+	// (detailedExitCode); it is always false for a plain diff.
+	deployed bool
 }
 
 // commonDiffFlags returns common flags for helm diff, not in release-specific context
@@ -3092,26 +3149,29 @@ func (st *HelmState) prepareDiffReleases(helm helmexec.Interface, additionalValu
 	opt.ExcludeSecrets = !showSecrets
 
 	mu := &sync.RWMutex{}
-	installedReleases := map[string]bool{}
+	deployedReleases := map[string]bool{}
 
-	isInstalled := func(r *ReleaseSpec) (bool, error) {
+	isDeployed := func(r *ReleaseSpec) (bool, error) {
 		id := ReleaseToID(r)
 
 		mu.RLock()
-		v, ok := installedReleases[id]
+		v, ok := deployedReleases[id]
 		mu.RUnlock()
 
 		if ok {
 			return v, nil
 		}
 
-		v, err := st.isReleaseInstalled(st.createHelmContext(r, 0), helm, *r)
+		// A release that exists but is not in the "deployed" state (failed,
+		// pending, ...) is reported as not-deployed so that the diff/apply
+		// pipeline below triggers the upgrade instead of skipping it.
+		_, v, err := st.isReleaseInstalled(st.createHelmContext(r, 0), helm, *r)
 		if err != nil {
 			return false, err
 		}
 
 		mu.Lock()
-		installedReleases[id] = v
+		deployedReleases[id] = v
 		mu.Unlock()
 
 		return v, nil
@@ -3160,10 +3220,10 @@ func (st *HelmState) prepareDiffReleases(helm helmexec.Interface, additionalValu
 				}
 
 				if opt.SkipDiffOnInstall {
-					installed, err := isInstalled(release)
+					deployed, err := isDeployed(release)
 					if err != nil {
 						errs = append(errs, err)
-					} else if !installed {
+					} else if !deployed {
 						results <- diffPrepareResult{release: release, upgradeDueToSkippedDiff: true, suppressDiff: suppressDiff}
 						continue
 					}
@@ -3171,11 +3231,11 @@ func (st *HelmState) prepareDiffReleases(helm helmexec.Interface, additionalValu
 
 				var disableValidation bool
 				if (release.DisableValidationOnInstall != nil && *release.DisableValidationOnInstall) || opt.SkipDiffValidationOnInstall {
-					installed, err := isInstalled(release)
+					deployed, err := isDeployed(release)
 					if err != nil {
 						errs = append(errs, err)
 					} else {
-						disableValidation = !installed
+						disableValidation = !deployed
 					}
 				}
 
@@ -3203,6 +3263,24 @@ func (st *HelmState) prepareDiffReleases(helm helmexec.Interface, additionalValu
 
 				flags = st.appendValuesControlModeFlag(flags, opt.ReuseValues, opt.ResetValues, release)
 
+				// Determine the deployed state for every diffed release, but
+				// only when the caller treats a "changed" result as actionable
+				// (helmfile apply, or diff --detailed-exitcode): a non-deployed
+				// (failed/pending) release must be re-upgraded even when the
+				// diff shows no changes. A plain `helmfile diff` never acts on
+				// the result, so it skips this extra, unconditional `helm list`
+				// probe (the flag-specific isDeployed calls in the branches
+				// above remain, as they predate this behavior). The isDeployed
+				// cache usually already holds the answer from the branches
+				// above.
+				var deployed bool
+				if detailedExitCode && len(errs) == 0 {
+					deployed, err = isDeployed(release)
+					if err != nil {
+						errs = append(errs, err)
+					}
+				}
+
 				flags = append(flags, commonDiffFlags...)
 
 				if len(errs) > 0 {
@@ -3212,7 +3290,7 @@ func (st *HelmState) prepareDiffReleases(helm helmexec.Interface, additionalValu
 					}
 					results <- diffPrepareResult{errors: rsErrs, files: files, suppressDiff: suppressDiff}
 				} else {
-					results <- diffPrepareResult{release: release, flags: flags, errors: []*ReleaseError{}, files: files, suppressDiff: suppressDiff}
+					results <- diffPrepareResult{release: release, flags: flags, errors: []*ReleaseError{}, files: files, suppressDiff: suppressDiff, deployed: deployed}
 				}
 			}
 		},
@@ -3395,6 +3473,13 @@ func (st *HelmState) DiffReleases(helm helmexec.Interface, additionalValues []st
 					if relErr.Code != HelmDiffExitCodeChanged {
 						diffSpanErr = relErr
 					}
+				} else if detailedExitCode && !prep.deployed {
+					// diff found no changes, but the release is not in the
+					// "deployed" state: report it as changed so that apply
+					// reruns the upgrade instead of silently skipping a
+					// failed release.
+					st.logger.Infof("Release %s is not in the deployed state; treating it as changed", release.Name)
+					results <- diffResult{release, &ReleaseError{ReleaseSpec: release, err: nil, Code: HelmDiffExitCodeChanged}, buf}
 				} else {
 					// diff succeeded, found no changes
 					results <- diffResult{release, nil, buf}
@@ -4190,6 +4275,12 @@ func (st *HelmState) getKubeContext(release *ReleaseSpec) string {
 	if release.KubeContext != "" {
 		return release.KubeContext
 	}
+	// st.Env.KubeContext is the resolved environment kubeContext: the environment's own, or the one
+	// inherited from a parent helmfile (inherits: [environments]), which st.Environments does not hold.
+	if st.Env.KubeContext != "" {
+		return st.Env.KubeContext
+	}
+	// Fallback for a state built without loadEnvValues (e.g. unit tests), where only the declaration is set.
 	if st.Environments[st.Env.Name].KubeContext != "" {
 		return st.Environments[st.Env.Name].KubeContext
 	}

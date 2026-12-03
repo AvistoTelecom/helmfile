@@ -4,6 +4,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 func TestMapUtil_StrKeys(t *testing.T) {
@@ -69,7 +71,9 @@ func TestMapUtil_KeyArg(t *testing.T) {
 
 	key := []string{"a", "b", "c"}
 
-	Set(m, key, "C", false)
+	if err := Set(m, key, "C", false); err != nil {
+		t.Fatal(err)
+	}
 
 	c := (((m["a"].(map[string]any))["b"]).(map[string]any))["c"]
 
@@ -83,7 +87,9 @@ func TestMapUtil_IndexedKeyArg(t *testing.T) {
 
 	key := []string{"a", "b[0]", "c"}
 
-	Set(m, key, "C", false)
+	if err := Set(m, key, "C", false); err != nil {
+		t.Fatal(err)
+	}
 
 	c := (((m["a"].(map[string]any))["b"].([]any))[0].(map[string]any))["c"]
 
@@ -124,7 +130,9 @@ func TestMapUtil_IndexedKeyArg2(t *testing.T) {
 					k := ParseKey(op[0])
 					v := op[1]
 
-					Set(set, k, v, false)
+					if err := Set(set, k, v, false); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			if !reflect.DeepEqual(set, c.want) {
@@ -409,7 +417,9 @@ func TestMapUtil_Issue2281_ArrayMerging(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result := tt.initialMap
 			for _, op := range tt.operations {
-				Set(result, op.key, op.value, false)
+				if err := Set(result, op.key, op.value, false); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			if !reflect.DeepEqual(result, tt.expected) {
@@ -430,7 +440,9 @@ func TestMapUtil_Issue2281_EmptyMapScenario(t *testing.T) {
 		set := map[string]any{}
 
 		// Simulating: --state-values-set top.array[0]=cmdlinething1
-		Set(set, []string{"top", "array[0]"}, "cmdlinething1", false)
+		if err := Set(set, []string{"top", "array[0]"}, "cmdlinething1", false); err != nil {
+			t.Fatal(err)
+		}
 
 		// Check what we got
 		topArray := set["top"].(map[string]any)["array"].([]any)
@@ -450,7 +462,9 @@ func TestMapUtil_Issue2281_EmptyMapScenario(t *testing.T) {
 
 		// Simulating: --state-values-set top.complexArray[1].anotherThing=cmdline
 		// WITHOUT first defining complexArray[0]
-		Set(set, []string{"top", "complexArray[1]", "anotherThing"}, "cmdline", false)
+		if err := Set(set, []string{"top", "complexArray[1]", "anotherThing"}, "cmdline", false); err != nil {
+			t.Fatal(err)
+		}
 
 		// Check what we got
 		topComplexArray := set["top"].(map[string]any)["complexArray"].([]any)
@@ -1002,5 +1016,272 @@ func TestDeepCopyMap_AnyKeysNormalises(t *testing.T) {
 	}
 	if mixed["str"] != "str_key" {
 		t.Errorf("string key should be preserved; got: %v", mixed)
+	}
+}
+
+func TestSet_GrowsExistingArrayForNestedKey(t *testing.T) {
+	m := map[string]any{}
+
+	if err := Set(m, []string{"servers[0]", "host"}, "a", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set(m, []string{"servers[1]", "host"}, "b", false); err != nil {
+		t.Fatal(err)
+	}
+
+	expected := map[string]any{
+		"servers": []any{
+			map[string]any{"host": "a"},
+			map[string]any{"host": "b"},
+		},
+	}
+	if !reflect.DeepEqual(m, expected) {
+		t.Errorf("unexpected result: expected=%v, actual=%v", expected, m)
+	}
+}
+
+func TestSet_LaterAssignmentReplacesValueOfAnotherType(t *testing.T) {
+	tests := []struct {
+		name     string
+		ops      [][]string
+		expected map[string]any
+	}{
+		{
+			name:     "scalar replaced by map",
+			ops:      [][]string{{"foo", "1"}, {"foo.bar", "2"}},
+			expected: map[string]any{"foo": map[string]any{"bar": int64(2)}},
+		},
+		{
+			name:     "scalar replaced by array",
+			ops:      [][]string{{"foo", "1"}, {"foo[0]", "2"}},
+			expected: map[string]any{"foo": []any{int64(2)}},
+		},
+		{
+			name:     "map replaced by array",
+			ops:      [][]string{{"foo.bar", "1"}, {"foo[0]", "2"}},
+			expected: map[string]any{"foo": []any{int64(2)}},
+		},
+		{
+			name:     "array element scalar replaced by map",
+			ops:      [][]string{{"foo[0]", "1"}, {"foo[0].bar", "2"}},
+			expected: map[string]any{"foo": []any{map[string]any{"bar": int64(2)}}},
+		},
+		{
+			name:     "array replaced by map",
+			ops:      [][]string{{"foo[0]", "1"}, {"foo.bar", "2"}},
+			expected: map[string]any{"foo": map[string]any{"bar": int64(2)}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := map[string]any{}
+			for _, op := range tt.ops {
+				if err := Set(m, ParseKey(op[0]), op[1], false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !reflect.DeepEqual(m, tt.expected) {
+				t.Errorf("unexpected result: expected=%v, actual=%v", tt.expected, m)
+			}
+		})
+	}
+}
+
+func TestSet_RejectsOutOfRangeIndex(t *testing.T) {
+	tests := []struct {
+		key     string
+		wantErr string
+	}{
+		{key: "foo[-1]", wantErr: `negative index -1 not allowed in "foo[-1]"`},
+		{key: "foo[0].bar[-2]", wantErr: `negative index -2 not allowed in "bar[-2]"`},
+		{key: "foo[65537]", wantErr: `index 65537 in "foo[65537]" is greater than the maximum supported index of 65536`},
+		{key: "foo[-1].bar", wantErr: `negative index -1 not allowed in "foo[-1]"`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.key, func(t *testing.T) {
+			m := map[string]any{"keep": "me"}
+
+			err := Set(m, ParseKey(tt.key), "x", false)
+			if err == nil || err.Error() != tt.wantErr {
+				t.Fatalf("Set(%q) error = %v, want %q", tt.key, err, tt.wantErr)
+			}
+			if !reflect.DeepEqual(m, map[string]any{"keep": "me"}) {
+				t.Errorf("Set(%q) modified the map: %v", tt.key, m)
+			}
+		})
+	}
+}
+
+func TestSet_AcceptsMaxIndex(t *testing.T) {
+	m := map[string]any{}
+
+	if err := Set(m, ParseKey("foo[65536]"), "x", false); err != nil {
+		t.Fatal(err)
+	}
+
+	list, ok := m["foo"].([]any)
+	if !ok || len(list) != MaxIndex+1 || list[MaxIndex] != "x" {
+		t.Fatalf("foo has %d elements, want the last of %d to be \"x\"", len(list), MaxIndex+1)
+	}
+}
+
+// Helm's --set reads each further [n] after a list index as an index into a
+// nested list, so foo[0][1]=x sets foo to [[null, x]].
+func TestSet_NestedListIndexes(t *testing.T) {
+	tests := []struct {
+		name     string
+		ops      [][]string
+		expected map[string]any
+	}{
+		{
+			name:     "two indexes",
+			ops:      [][]string{{"foo[0][1]", "x"}},
+			expected: map[string]any{"foo": []any{[]any{nil, "x"}}},
+		},
+		{
+			name:     "three indexes",
+			ops:      [][]string{{"foo[1][0][1]", "x"}},
+			expected: map[string]any{"foo": []any{nil, []any{[]any{nil, "x"}}}},
+		},
+		{
+			name:     "grows an existing nested list",
+			ops:      [][]string{{"foo[1][0]", "a"}, {"foo[1][2]", "b"}},
+			expected: map[string]any{"foo": []any{nil, []any{"a", nil, "b"}}},
+		},
+		{
+			name:     "map inside a nested list",
+			ops:      [][]string{{"foo[0][1].bar", "x"}},
+			expected: map[string]any{"foo": []any{[]any{nil, map[string]any{"bar": "x"}}}},
+		},
+		{
+			name:     "scalar element replaced by a nested list",
+			ops:      [][]string{{"foo[0]", "1"}, {"foo[0][1]", "x"}},
+			expected: map[string]any{"foo": []any{[]any{nil, "x"}}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := map[string]any{}
+			for _, op := range tt.ops {
+				if err := Set(m, ParseKey(op[0]), op[1], false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !reflect.DeepEqual(m, tt.expected) {
+				t.Errorf("unexpected result: expected=%v, actual=%v", tt.expected, m)
+			}
+		})
+	}
+}
+
+// The override is what Set makes of foo[0][1]=x. CLI overrides merge lists
+// element by element, so it changes only that element of the nested list.
+func TestMergeMaps_MergeStrategyMergesNestedLists(t *testing.T) {
+	base := map[string]any{"foo": []any{[]any{"a", "b"}, "c"}}
+	override := map[string]any{"foo": []any{[]any{nil, "x"}}}
+
+	got := MergeMaps(base, override, MergeOptions{ArrayStrategy: ArrayMergeStrategyMerge})
+
+	expected := map[string]any{"foo": []any{[]any{"a", "x"}, "c"}}
+	if !reflect.DeepEqual(got, expected) {
+		t.Errorf("unexpected result: expected=%v, actual=%v", expected, got)
+	}
+}
+
+// With the sparse strategy, a nested list follows the same rule as the outer
+// one once that is merged element by element: it is merged when it contains a
+// nil itself and replaces the base list otherwise.
+func TestMergeMaps_SparseStrategyMergesSparseNestedLists(t *testing.T) {
+	base := map[string]any{"foo": []any{[]any{"a", "b"}, "c"}}
+
+	tests := []struct {
+		name     string
+		override []any
+		expected []any
+	}{
+		{
+			name:     "sparse nested list is merged",
+			override: []any{[]any{nil, "y"}, nil},
+			expected: []any{[]any{"a", "y"}, "c"},
+		},
+		{
+			name:     "complete nested list replaces the base list",
+			override: []any{[]any{"x", "y"}, nil},
+			expected: []any{[]any{"x", "y"}, "c"},
+		},
+		{
+			name:     "complete outer list replaces even a nested list with a nil",
+			override: []any{[]any{nil, "y"}, "x"},
+			expected: []any{[]any{nil, "y"}, "x"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := MergeMaps(base, map[string]any{"foo": tt.override})["foo"]
+			if !reflect.DeepEqual(got, tt.expected) {
+				t.Errorf("unexpected result: expected=%v, actual=%v", tt.expected, got)
+			}
+		})
+	}
+}
+
+// A malformed list index is reported instead of being silently dropped or
+// turned into a map key. Helm's --set also rejects foo[0]bar and foo[a].
+func TestSet_RejectsMalformedListIndex(t *testing.T) {
+	tests := []struct {
+		key     string
+		wantErr string
+	}{
+		{key: "foo[0]bar", wantErr: `invalid list index in "foo[0]bar": expected <key>[<index>]`},
+		{key: "foo[0]bar[1]", wantErr: `invalid list index in "foo[0]bar[1]": expected <key>[<index>]`},
+		{key: "foo[a]", wantErr: `invalid list index in "foo[a]": expected <key>[<index>]`},
+		{key: "foo[0", wantErr: `invalid list index in "foo[0": expected <key>[<index>]`},
+		{key: "[0]", wantErr: `invalid list index in "[0]": expected <key>[<index>]`},
+		{key: "foo[0].[1]", wantErr: `invalid list index in "[1]": expected <key>[<index>]`},
+		{key: "foo[0][-1]", wantErr: `negative index -1 not allowed in "foo[0][-1]"`},
+		{key: "foo[0][65537]", wantErr: `index 65537 in "foo[0][65537]" is greater than the maximum supported index of 65536`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.key, func(t *testing.T) {
+			m := map[string]any{"keep": "me"}
+
+			err := Set(m, ParseKey(tt.key), "x", false)
+			if err == nil || err.Error() != tt.wantErr {
+				t.Fatalf("Set(%q) error = %v, want %q", tt.key, err, tt.wantErr)
+			}
+			if !reflect.DeepEqual(m, map[string]any{"keep": "me"}) {
+				t.Errorf("Set(%q) modified the map: %v", tt.key, m)
+			}
+		})
+	}
+}
+
+func TestMapUtil_NonStringKeys(t *testing.T) {
+	var m any
+	if err := yaml.Unmarshal([]byte("errorPages:\n  404: not-found\n  503: unavailable\nflags:\n  true: enabled\n"), &m); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := CastKeysToStrings(m)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	expected := map[string]any{
+		"errorPages": map[string]any{
+			"404": "not-found",
+			"503": "unavailable",
+		},
+		"flags": map[string]any{
+			"true": "enabled",
+		},
+	}
+	if !reflect.DeepEqual(r, expected) {
+		t.Errorf("unexpected result: expected=%v, got=%v", expected, r)
 	}
 }

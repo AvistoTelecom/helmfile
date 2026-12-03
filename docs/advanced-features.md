@@ -37,6 +37,8 @@ helmfile apply --track-mode kubedog --track-timeout 300 --track-logs --track-log
 - **`trackLogsInterval`**: Interval between log output updates, as a duration such as `1s` or `30s` (default: `10s`; minimum: `1s`)
 - **`trackLogsUntilReady`**: With `trackLogs: true`, stop routine pod logs once each pod first becomes ready (default: false)
 - **`trackFailedLogs`**: Print collected logs only for pods that fail during deployment
+- **`trackFailOnError`**: Exit with an error when tracking fails (default: false). The release setting takes precedence over `--track-fail-on-error`
+- **`helmStuckGrace`**: Seconds to wait, once every tracked resource has converged, for the helm process to exit before helmfile sends it SIGINT (default: `0`, disabled). Also available as `helmDefaults.helmStuckGrace` and `--helm-stuck-grace`
 
 To see logs only for failed pods, set `trackFailedLogs: true` on a release or use `--track-failed-logs` with `helmfile apply` or `helmfile sync`. If both log options are enabled, logs from all tracked pods are printed.
 
@@ -442,6 +444,18 @@ dependencies:
   condition: baz.enabled
 ```
 
+The `condition` defaults to `<alias or chart name>.enabled`. Set `condition` on the dependency to use another values path, for example one under `global` that a parent chart and its subcharts share:
+
+```yaml
+releases:
+- name: foo
+  chart: ./path/to/foo
+  dependencies:
+  - chart: stable/envoy
+    version: 1.5
+    condition: global.envoy.enabled
+```
+
 Please see #649 for more context around this feature.
 
 After the support for adhoc dependency to local chart (#1765),
@@ -463,9 +477,12 @@ dependencies:
   name: bar
   repo: file:///abs/path/to/bar
   condition: bar.enabled
+  version: ">=0.0.0-0"
 ```
 
 Please read https://github.com/roboll/helmfile/issues/1762#issuecomment-816341251 for more details.
+
+The `version` of a dependency is optional. When it is empty, Helmfile writes `>=0.0.0-0` for a local chart or a chart fetched with go-getter, which accepts the chart's version even when it is a prerelease such as `1.2.3-rc.1`, and `*` for a chart from a repository or an OCI registry, which selects the latest version that is not a prerelease.
 
 ### OCI chart dependencies
 

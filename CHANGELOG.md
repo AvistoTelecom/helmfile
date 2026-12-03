@@ -1,7 +1,14 @@
 ## [Unreleased]
 
+### Changed
+
+- `helmfile apply` now always reruns `helm upgrade` for releases that exist in the cluster but are not in the `deployed` state (e.g. `failed` or `pending`), even when helm-diff reports no changes. Previously an unchanged failed release was silently skipped, giving the false impression of a successful deployment. `helmfile diff --detailed-exitcode` likewise reports such releases as changed (exit code 2); a plain `helmfile diff` is unaffected. Releases checked through the `HELMFILE_USE_HELM_STATUS_TO_CHECK_RELEASE_EXISTENCE` environment variable keep the previous behavior, because `helm status` cannot distinguish release states (#1043)
+- `helm list` is now invoked with `-o yaml` and its output is parsed into a structured release description instead of tab-separated text (#1043)
+- `helmfile sync` and `helmfile apply` now read the deployed chart version for the end-of-run summary via `helm history <release> --max 1` instead of a namespace-wide `helm list --filter ^<release>$` scan, which listed every release in the namespace after each installed release and slowed runs with many or history-heavy releases (#2915)
+
 ### Added
 
+- Add `condition` to release `dependencies:` entries, written to the generated `Chart.yaml`; it defaults to `<alias or chart name>.enabled` when empty (#1258)
 - Add opt-in OpenTelemetry tracing and metrics (`--otel-tracing` / `HELMFILE_OTEL_TRACING`, experimental): command/state-load/release/hook spans with one span per helm subprocess, plus `helmfile.helm.exec.duration`, `helmfile.release.duration`, and `helmfile.release.count` metrics (per-release dimensions opt-in via `HELMFILE_OTEL_METRICS_PER_RELEASE`), exported via standard `OTEL_*` environment variables. See [docs/otel.md](docs/otel.md) and the [design proposal](docs/proposals/otel-tracing.md) (#2767)
 - Add support for `conditionTemplate` and allow `condition` to be set directly to `true` or `false`.
 - Add `--allow-failed-releases` global flag to continue preparing charts for the remaining releases when chart preparation fails for a release; failed releases are skipped and all failures are reported at the end (#2616)
@@ -10,6 +17,10 @@
 ### Deprecated
 
 - The label key `dir` is now reserved for the `dir=` selector. User-defined `dir` labels in `commonLabels` or release `labels` log a warning and are ignored for selector matching; they will be rejected with an error in a future release (#2609)
+
+### Fixed
+
+- A sub-helmfile with `inherits: [environments]` now applies the parent environment's `kubeContext` to its releases; they used to ignore it. The sub-helmfile's own `kubeContext` for that environment still wins, as its values do. For the same reason, in a multi-document helmfile `.Environment.KubeContext` now renders the later document's `kubeContext`, the one helm already received, instead of the first document's (#2928)
 
 ## [1.4.1] - 2026-03-03
 

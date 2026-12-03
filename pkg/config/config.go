@@ -11,8 +11,9 @@ import (
 // stateValuesSetStringRE matches a single key=value assignment within one
 // --state-values-set-string flag value. The value is either a quoted string,
 // which may contain commas, or a run of plain or backslash-escaped characters
-// ending at the next unescaped comma.
-var stateValuesSetStringRE = regexp.MustCompile(`(?s)(?:,|^)([^\s=]+)=(['"][^'"]*['"]|(?:\\.|[^,\\])*\\?)`)
+// ending at the next unescaped comma. A key may hold an escaped comma but no
+// bare one, so a missing "=" cannot merge two assignments into one key.
+var stateValuesSetStringRE = regexp.MustCompile(`(?s)(?:,|^)((?:\\[^\s=]|[^\s=,\\])+\\?)=(['"][^'"]*['"]|(?:\\.|[^,\\])*\\?)`)
 
 // NewCLIConfigImpl parses the raw --state-values-set-string and
 // --state-values-set flag values into state value overrides on g.
@@ -25,7 +26,8 @@ func NewCLIConfigImpl(g *GlobalImpl) error {
 
 // parseStateValuesSetString applies the --state-values-set-string flag values
 // to g. Unlike --state-values-set, values are kept as strings without type
-// conversion.
+// conversion. Text that no assignment matches (a missing "=", an empty key or
+// a leading or trailing comma) is reported as an error.
 func parseStateValuesSetString(g *GlobalImpl) error {
 	optsSet := g.RawStateValuesSetString()
 	if len(optsSet) == 0 {
@@ -34,9 +36,21 @@ func parseStateValuesSetString(g *GlobalImpl) error {
 
 	set := map[string]any{}
 	for _, raw := range optsSet {
+		// A leading comma otherwise merges into the following assignment's
+		// match and goes unreported.
+		if strings.HasPrefix(raw, ",") {
+			return fmt.Errorf("--state-values-set-string: invalid assignment %q: expected <key>=<value>", "")
+		}
+		for _, unmatched := range stateValuesSetStringRE.Split(raw, -1) {
+			if unmatched != "" {
+				return fmt.Errorf("--state-values-set-string: invalid assignment %q: expected <key>=<value>", strings.TrimPrefix(unmatched, ","))
+			}
+		}
 		for _, match := range stateValuesSetStringRE.FindAllStringSubmatch(raw, -1) {
 			key, value := match[1], match[2]
-			maputil.Set(set, maputil.ParseKey(key), unescapeCommas(value), true)
+			if err := maputil.Set(set, maputil.ParseKey(key), unescapeCommas(value), true); err != nil {
+				return fmt.Errorf("--state-values-set-string: invalid assignment %q: %w", key+"="+value, err)
+			}
 		}
 	}
 	g.SetSet(set)
@@ -53,6 +67,9 @@ func parseStateValuesSet(g *GlobalImpl) error {
 
 	set := map[string]any{}
 	for _, raw := range optsSet {
+		if raw == "" {
+			continue
+		}
 		for _, assignment := range splitOnUnescapedCommas(raw) {
 			if err := setAssignment(set, assignment); err != nil {
 				return err
@@ -67,11 +84,13 @@ func parseStateValuesSet(g *GlobalImpl) error {
 // error instead of panicking when the assignment is malformed.
 func setAssignment(set map[string]any, assignment string) error {
 	key, value, found := strings.Cut(unescapeCommas(assignment), "=")
-	if !found || key == "" {
+	if !found || key == "" || strings.TrimLeft(key, " \t\r\n\f") != key {
 		return fmt.Errorf("--state-values-set: invalid assignment %q: expected <key>=<value>", assignment)
 	}
 
-	maputil.Set(set, maputil.ParseKey(key), value, false)
+	if err := maputil.Set(set, maputil.ParseKey(key), value, false); err != nil {
+		return fmt.Errorf("--state-values-set: invalid assignment %q: %w", assignment, err)
+	}
 	return nil
 }
 

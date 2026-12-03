@@ -669,7 +669,23 @@ func (helm *execer) ReleaseStatus(context HelmContext, name string, flags ...str
 	return err
 }
 
-func (helm *execer) List(context HelmContext, filter string, flags ...string) (string, error) {
+// HelmReleaseOutput is one entry of `helm list` output, parsed from the
+// yaml output format (`helm list -o yaml`). Field names follow the snake_case
+// keys emitted by helm.
+type HelmReleaseOutput struct {
+	Name       string `yaml:"name"`
+	Namespace  string `yaml:"namespace"`
+	Revision   string `yaml:"revision"`
+	Updated    string `yaml:"updated"`
+	Status     string `yaml:"status"`
+	Chart      string `yaml:"chart"`
+	AppVersion string `yaml:"app_version"`
+}
+
+// List runs `helm list` with the given filter and flags, and parses the yaml
+// output (callers must pass `-o yaml`) into a structured release description.
+// The zero HelmReleaseOutput means the release was not found.
+func (helm *execer) List(context HelmContext, filter string, flags ...string) (HelmReleaseOutput, error) {
 	helm.logger.Infof("Listing releases matching %v", filter)
 	preArgs := make([]string, 0)
 	env := make(map[string]string)
@@ -677,17 +693,80 @@ func (helm *execer) List(context HelmContext, filter string, flags ...string) (s
 
 	enableLiveOutput := false
 	out, err := helm.execWithContext(context.Ctx, append(append(preArgs, args...), flags...), env, &enableLiveOutput)
-	// In v2 we have been expecting `helm list FILTER` prints nothing.
-	// In v3 helm still prints the header like `NAME	NAMESPACE	REVISION	UPDATED	STATUS	CHART	APP VERSION`,
-	// which confuses helmfile's existing logic that treats any non-empty output from `helm list` is considered as the indication
-	// of the release to exist.
-	//
-	// This fixes it by removing the header from the v3 output, so that the output is formatted the same as that of v2.
-	lines := strings.Split(string(out), "\n")
-	lines = lines[1:]
-	out = []byte(strings.Join(lines, "\n"))
-	helm.info(out)
-	return string(out), err
+	if err != nil {
+		return HelmReleaseOutput{}, err
+	}
+
+	var releases []HelmReleaseOutput
+	if err := yaml.Unmarshal(out, &releases); err != nil {
+		return HelmReleaseOutput{}, fmt.Errorf("parsing `helm list` output: %w", err)
+	}
+	if len(releases) == 0 {
+		return HelmReleaseOutput{}, nil
+	}
+	if len(releases) > 1 {
+		// Callers filter with an exact-match regex (^name$), so this should
+		// not happen; warn rather than silently act on the wrong entry.
+		helm.logger.Warnf("`helm list --filter %s` returned %d releases where one was expected; using the first", filter, len(releases))
+	}
+
+	// Log it in the historical tabular format for parity.
+	release := releases[0]
+	helm.info([]byte(fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s\t%s",
+		release.Name, release.Namespace, release.Revision, release.Updated, release.Status, release.Chart, release.AppVersion)))
+	return release, nil
+}
+
+// helmHistoryEntry is one entry of `helm history -o yaml` output. Unlike
+// `helm list`, helm emits the revision as an integer here.
+type helmHistoryEntry struct {
+	Revision   int    `yaml:"revision"`
+	Updated    string `yaml:"updated"`
+	Status     string `yaml:"status"`
+	Chart      string `yaml:"chart"`
+	AppVersion string `yaml:"app_version"`
+}
+
+// LatestRevision implements ReleaseHistoryReader. It runs
+// `helm history <name> --max 1 -o yaml` and returns the latest revision.
+// A missing release is not an error: the zero HelmReleaseOutput is returned,
+// mirroring List.
+func (helm *execer) LatestRevision(context HelmContext, name string, flags ...string) (HelmReleaseOutput, error) {
+	helm.logger.Infof("Getting latest revision of %v", name)
+	env := make(map[string]string)
+	args := []string{"history", name, "--max", "1", "-o", "yaml"}
+
+	enableLiveOutput := false
+	out, err := helm.execWithContext(context.Ctx, append(args, flags...), env, &enableLiveOutput)
+	if err != nil {
+		if strings.Contains(err.Error(), "release: not found") {
+			return HelmReleaseOutput{}, nil
+		}
+		return HelmReleaseOutput{}, err
+	}
+
+	var entries []helmHistoryEntry
+	if err := yaml.Unmarshal(out, &entries); err != nil {
+		return HelmReleaseOutput{}, fmt.Errorf("parsing `helm history` output: %w", err)
+	}
+	if len(entries) == 0 {
+		return HelmReleaseOutput{}, nil
+	}
+
+	// helm prints history in ascending revision order; with --max 1 there is
+	// a single entry, but take the last one in case a helm version ignores it.
+	latest := entries[len(entries)-1]
+	release := HelmReleaseOutput{
+		Name:       name,
+		Revision:   strconv.Itoa(latest.Revision),
+		Updated:    latest.Updated,
+		Status:     latest.Status,
+		Chart:      latest.Chart,
+		AppVersion: latest.AppVersion,
+	}
+	helm.info([]byte(fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s",
+		release.Name, release.Revision, release.Updated, release.Status, release.Chart, release.AppVersion)))
+	return release, nil
 }
 
 func (helm *execer) DecryptSecret(context HelmContext, name string, flags ...string) (string, error) {
