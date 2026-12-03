@@ -1,0 +1,48 @@
+name: render-manifests release
+
+# Builds the render-manifests pre-commit hook binary (hooks/helmfile-render-manifests) and, on a
+# render-manifests-v* tag, publishes it as a release that hooks/helmfile-render-manifests/run.sh
+# downloads. Kept apart from the upstream helmfile release (tags v0*/v1*).
+on:
+  push:
+    tags:
+      - "render-manifests-v*"
+  pull_request:
+    branches: [main]
+    paths:
+      - "hooks/helmfile-render-manifests/**"
+      - ".pre-commit-hooks.yaml"
+      - ".github/workflows/render-manifests-release.yaml"
+      - "go.mod"
+      - "go.sum"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Tag matches run.sh VERSION
+        if: startsWith(github.ref, 'refs/tags/')
+        run: grep -qx "VERSION=\"${GITHUB_REF_NAME}\"" hooks/helmfile-render-manifests/run.sh
+      - name: Build
+        run: |
+          mkdir dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 \
+              go build -trimpath -ldflags "-s -w" \
+              -o "dist/helmfile-render-manifests_${target%/*}_${target#*/}" ./hooks/helmfile-render-manifests
+          done
+          cd dist && sha256sum helmfile-render-manifests_* > checksums.txt && cat checksums.txt && ls -lh
+      - name: Smoke test
+        run: dist/helmfile-render-manifests_linux_amd64 2>&1 | grep -q usage
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes "render-manifests pre-commit hook binaries" --latest=false
